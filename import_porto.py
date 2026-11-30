@@ -70,28 +70,24 @@ def edges(path):
 
 def points(path, split):
     trip_id = 1
-    pending = []
-    total = 0
+    point_no = 0
     with path.open() as file:
         for line in file:
             fields = line.split()
             if not fields:
                 continue
             if len(fields) == 1:
-                if int(fields[0]) != -trip_id or not pending:
+                if int(fields[0]) != -trip_id or point_no == 0:
                     raise ValueError(f"Unexpected trip delimiter in {path}: {fields[0]}")
-                yield from pending
-                total += len(pending)
-                pending.clear()
+                point_no = 0
                 trip_id += 1
                 continue
             timestamp, lat, lng, edge = fields
             recorded_at = datetime.fromtimestamp(int(timestamp), timezone.utc).isoformat()
-            pending.append((split, trip_id, len(pending) + 1, recorded_at, float(lat), float(lng), int(edge)))
-    expected_trips, expected_points = SPLITS[split]
-    if pending or trip_id - 1 != expected_trips or total != expected_points:
-        raise ValueError(f"Unexpected trip or point count in {path}")
-    print(f"{split}: {trip_id - 1:,} trips, {total:,} GPS points", flush=True)
+            point_no += 1
+            yield split, trip_id, point_no, recorded_at, float(lat), float(lng), int(edge)
+    if point_no:
+        raise ValueError(f"Missing final trip delimiter in {path}")
 
 
 def load_porto(cursor):
