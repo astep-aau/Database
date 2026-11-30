@@ -41,6 +41,19 @@ services:
       migrate:
         condition: service_completed_successfully   # tables must exist before importing
 
+  get-porto:
+    profiles: [porto]
+    build: .
+    command: ["python", "import_porto.py"]
+    environment:
+      POSTGRES_HOST: db
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    depends_on:
+      db:
+        condition: service_healthy
+
 volumes:
   data:
   dataset:

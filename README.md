@@ -58,11 +58,30 @@ docker compose up -d --build get-data
 
 The importer fills `osm_nodes`, `osm_edges`, and `trajectories` (created by the migrations, together with the `trajectory_lines` view). The trajectory table stores `taxi_id` from CSV column 1 and `trajectory_id` from CSV column 2. `trajectory_lines` creates one road-following PostGIS line per trip when queried. Use `dataset = 'traj_train_100'` when viewing the complete training data because the smaller training files overlap. Release files are checksum-verified and cached in the `dataset` Docker volume. The map is extracted into `bj_data/map/`. On re-import, nodes and edges are upserted on their primary key and trajectories are reloaded; the tables themselves are never dropped.
 
+### Import DiffMM Porto locally
+
+```bash
+docker compose run --rm --build get-porto
+```
+
+Compose starts the database if needed. The importer downloads the published train, validation, and test subsets and their matching road network, then loads them in one transaction. It creates a separate `diffmm_porto` schema without changing the existing Beijing tables. A rerun verifies the road network and split totals and refreshes the map view without downloading or overwriting data. If a pre-existing Porto schema is incomplete, the job fails without replacing it.
+
+- `diffmm_porto.nodes` and `diffmm_porto.edges` contain the Porto road network and geometries.
+- `diffmm_porto.gps_points` contains the recorded GPS coordinates and the published `matched_edge_id` for each point. Trip IDs are local to each split. Use `(split, trip_id)` and sort by `point_no` to retrieve one trip.
+
+`diffmm_porto.trip_map` contains all three splits. Each row shows the raw `latitude` and `longitude`, the `matched_edge_id`, and both shapes together in `geom`: the recorded GPS dot and the full matched road segment.
+
+In pgAdmin, open **Schemas → diffmm_porto → Views → trip_map**. Choose **View/Edit Data → Filtered Rows**, filter by `split` and `trip_id` (for example, `split = 'test' AND trip_id = 1`), then click the map icon on `geom`. Filter first so pgAdmin doesn't try to load the full dataset at once.
+
+This import is opt-in in local Compose. The deployed workflow imports Porto automatically. The webapp API and training scripts still use Beijing.
+
 ### Kubernetes deployment
 
 Pushes to `main` build the importer and migration images, deploy the PostGIS database, and run migrations and the import Job in the `main` namespace. The cluster must have the existing `postgres-secret`, access to the GHCR image, enough disk space, and a self-hosted runner with a valid kubeconfig and permission to manage these resources. The PVC requests 100 GiB; the import Job uses up to 10 GiB of temporary download storage. A completed Job prevents re-imports; a failed Job is replaced on the next deployment.
 
-Monitor the import with `kubectl logs -f job/dataset-import -n main`. If the import fails, the next deployment retries it and replaces any partially imported dataset tables.
+Monitor the Beijing import with `kubectl logs -f job/dataset-import -n main`. If it fails, the next deployment retries the Beijing import.
+
+The deploy workflow also runs a separate `dataset-porto-<run-id>-<attempt>` Job. It uses the same database and secret as Beijing but only writes to `diffmm_porto`. Failures roll back the import; rerun the workflow to retry. Check the workflow logs or use `kubectl logs -n main job/dataset-porto-<run-id>-<attempt>` before the job expires after one day.
 
 ### Wanna watch?
 
