@@ -21,7 +21,7 @@ jobs:
         uses: actions/checkout@v6
 
       - name: check python
-        run: python -m py_compile import_data.py download_data.py migrations/apply_migrations.py
+        run: python -m py_compile import_data.py download_data.py import_porto.py migrations/apply_migrations.py
 
   build-and-push:
     needs: check
@@ -97,4 +97,23 @@ jobs:
             exit 1
           fi
           kubectl logs job/dataset-import -n main
+
+      - name: import DiffMM Porto
+        run: |
+          job="dataset-porto-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          sed -e "s|PORTO_JOB|$job|" -e "s|DATASET_IMAGE|ghcr.io/${{ github.repository_owner }}/data:${{ github.sha }}|" k8s/import-porto.yaml | kubectl create -f -
+          for ((i=0; i<190; i++)); do
+            conditions=$(kubectl get "job/$job" -n main -o jsonpath='{range .status.conditions[?(@.status=="True")]}{.type}{"\n"}{end}')
+            if grep -qx Complete <<< "$conditions"; then
+              kubectl logs "job/$job" -n main
+              exit 0
+            fi
+            if grep -qx Failed <<< "$conditions"; then
+              break
+            fi
+            sleep 5
+          done
+          kubectl describe "job/$job" -n main || true
+          kubectl logs "job/$job" -n main || true
+          exit 1
 
