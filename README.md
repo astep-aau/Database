@@ -1,5 +1,48 @@
 # aSTEP Data!
 
+#### Browse the deployed database
+
+From your laptop, SSH into the server. Replace `YOUR_LOGIN` with your AAU username:
+
+```bash
+ssh YOUR_LOGIN@student.aau.dk@cs-astep02.srv.aau.dk
+```
+
+Choose either option to open a shell in the Postgres container:
+
+**Option 1: K9s**
+
+```bash
+k9s -n main
+```
+
+Select the pod whose name starts with `dataset-postgres-`, then press `s` to open its shell.
+
+**Option 2: kubectl**
+
+First, list deployments across all namespaces:
+
+```bash
+sudo k3s kubectl get deployments -A
+```
+
+Find `dataset-postgres` in the `main` namespace, then open its shell:
+
+```bash
+sudo k3s kubectl -n main exec -it deploy/dataset-postgres -- sh
+```
+
+**Once inside the container**, open PostgreSQL:
+
+```bash
+psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"
+```
+
+The username and database name are already set inside the container. When you see the `astep_db=#` prompt, try:
+
+- `\dn` — list schemas
+- `\dt diffmm_porto.*` — list tables in the Porto schema
+
 ## Env stuff
 
 ### Must do
