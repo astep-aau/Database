@@ -2,7 +2,7 @@
 
 #### Browse the deployed database
 
-From your laptop, SSH into the server. Replace `YOUR_LOGIN` with your AAU username:
+SSH into the server. Replace `YOUR_LOGIN` with your AAU username:
 
 ```bash
 ssh YOUR_LOGIN@student.aau.dk@cs-astep02.srv.aau.dk
