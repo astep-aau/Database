@@ -1,147 +1,134 @@
-"""Import the published DiffMM Porto subset into its own PostGIS schema."""
+import sys
+import zipfile
+from datetime import UTC, datetime
+from itertools import batched
 
-import csv
-from datetime import datetime, timezone
-import os
-from pathlib import Path
-from shutil import copyfileobj
-from tempfile import TemporaryDirectory, TemporaryFile
-from urllib.request import urlopen
+import geopandas as gpd
+from shapely.geometry import LineString, Point
 
-import psycopg2
+from database import get_engine, insert_rows
+from download_data import download_porto
 
+NETWORK = (5330, 11_491)  # Nodes and edges.
 
-SOURCE = (
-    "https://raw.githubusercontent.com/decisionintelligence/DiffMM/"
-    "2d5f2a3940a450290e8c497f14f84677782de5a7/data/porto"
-)
-SPLITS = {"train": (16000, 455764), "valid": (10000, 288269), "test": (10000, 287008)}
-NETWORK_COUNTS = (5330, 11491)  # nodes, edges in the pinned source
-SCHEMA = """
-CREATE SCHEMA diffmm_porto;
-CREATE TABLE diffmm_porto.nodes (
-    node_id integer PRIMARY KEY,
-    geometry geometry(Point, 4326) NOT NULL
-);
-CREATE TABLE diffmm_porto.edges (
-    edge_id integer PRIMARY KEY,
-    from_node_id integer NOT NULL REFERENCES diffmm_porto.nodes,
-    to_node_id integer NOT NULL REFERENCES diffmm_porto.nodes,
-    geometry geometry(LineString, 4326) NOT NULL
-);
-CREATE TABLE diffmm_porto.gps_points (
-    split text NOT NULL CHECK (split IN ('train', 'valid', 'test')),
-    trip_id integer NOT NULL,
-    point_no integer NOT NULL,
-    recorded_at timestamptz NOT NULL,
-    latitude double precision NOT NULL CHECK (latitude BETWEEN -90 AND 90),
-    longitude double precision NOT NULL CHECK (longitude BETWEEN -180 AND 180),
-    matched_edge_id integer NOT NULL REFERENCES diffmm_porto.edges,
-    geometry geometry(Point, 4326) GENERATED ALWAYS AS
-        (ST_SetSRID(ST_MakePoint(longitude, latitude), 4326)) STORED,
-    PRIMARY KEY (split, trip_id, point_no)
-);
-"""
+# Trips and GPS points in each file.
+TRAJECTORIES = {
+    "train": (405_374, 11_649_692),
+    "valid": (304_031, 8_742_477),
+    "test": (304_032, 8_743_356),
+}
 
 
-def copy_rows(cursor, table, columns, rows):
-    with TemporaryFile(mode="w+", encoding="utf-8", newline="") as file:
-        csv.writer(file, lineterminator="\n").writerows(rows)
-        file.seek(0)
-        cursor.copy_expert(f"COPY diffmm_porto.{table} ({columns}) FROM STDIN WITH (FORMAT csv)", file)
+def is_complete(db):
+    if not db.exec_driver_sql("SELECT to_regclass('diffmm_porto.gps_points')").scalar():
+        raise RuntimeError("Run the database migrations before importing Porto")
+
+    network = db.exec_driver_sql(
+        "SELECT (SELECT count(*) FROM diffmm_porto.nodes), (SELECT count(*) FROM diffmm_porto.edges)"
+    ).one()
+    if network != NETWORK:
+        return False
+
+    totals = db.exec_driver_sql("""
+        SELECT split, count(DISTINCT trip_id), count(*)
+        FROM diffmm_porto.gps_points
+        GROUP BY split
+    """)
+    return {split: (trips, points) for split, trips, points in totals} == TRAJECTORIES
 
 
-def nodes(path):
-    with path.open() as file:
-        for line in file:
-            node, lat, lng = line.split()
-            yield int(node), f"SRID=4326;POINT({float(lng)} {float(lat)})"
-
-
-def edges(path):
-    with path.open() as file:
-        for line in file:
-            edge, start, end, count, *coords = line.split()
-            if len(coords) != 2 * int(count):
-                raise ValueError(f"Unexpected geometry count for Porto edge {edge}")
-            wkt = ",".join(f"{float(lng)} {float(lat)}" for lat, lng in zip(coords[::2], coords[1::2]))
-            yield int(edge), int(start), int(end), f"SRID=4326;LINESTRING({wkt})"
-
-
-def points(path, split):
-    trip_id = 1
-    point_no = 0
-    with path.open() as file:
+def read_rows(archive, filename):
+    with archive.open(f"porto/{filename}") as file:
         for line in file:
             fields = line.split()
-            if not fields:
-                continue
-            if len(fields) == 1:
-                if int(fields[0]) != -trip_id or point_no == 0:
-                    raise ValueError(f"Unexpected trip delimiter in {path}: {fields[0]}")
-                point_no = 0
-                trip_id += 1
-                continue
-            timestamp, lat, lng, edge = fields
-            recorded_at = datetime.fromtimestamp(int(timestamp), timezone.utc).isoformat()
-            point_no += 1
-            yield split, trip_id, point_no, recorded_at, float(lat), float(lng), int(edge)
+            if fields:
+                yield fields
+
+
+def insert_nodes(db, archive):
+    print("Inserting nodes...")
+    rows = []
+    for node_id, lat, lon in read_rows(archive, "roadnetwork/nodeOSM.txt"):
+        rows.append((int(node_id), Point(float(lon), float(lat))))
+
+    nodes = gpd.GeoDataFrame(rows, columns=["node_id", "geometry"], geometry="geometry", crs=4326)
+    nodes.to_postgis("nodes", db, schema="diffmm_porto", if_exists="append", index=False)
+
+
+def insert_edges(db, archive):
+    print("Inserting edges...")
+    rows = []
+    for edge_id, start, end, size, *coords in read_rows(archive, "roadnetwork/edgeOSM.txt"):
+        if len(coords) != 2 * int(size):
+            raise ValueError(f"Wrong coordinate count for edge {edge_id}")
+
+        # Porto stores latitude first. PostGIS expects longitude first.
+        points = [(float(lon), float(lat)) for lat, lon in batched(coords, 2)]
+        rows.append((int(edge_id), int(start), int(end), LineString(points)))
+
+    columns = ["edge_id", "from_node_id", "to_node_id", "geometry"]
+    edges = gpd.GeoDataFrame(rows, columns=columns, geometry="geometry", crs=4326)
+    edges.to_postgis("edges", db, schema="diffmm_porto", if_exists="append", index=False)
+
+
+def read_points(archive, split):
+    trip_id = 1
+    point_no = 0
+
+    for fields in read_rows(archive, f"traj_{split}.txt"):
+        # A negative ID on its own line marks the end of a trip.
+        if len(fields) == 1:
+            if int(fields[0]) != -trip_id or point_no == 0:
+                raise ValueError(f"Invalid end of {split} trip {trip_id}")
+            trip_id += 1
+            point_no = 0
+            continue
+
+        timestamp, lat, lon, edge_id = fields
+        point_no += 1
+        recorded_at = datetime.fromtimestamp(int(timestamp), UTC)
+        yield split, trip_id, point_no, recorded_at, float(lat), float(lon), int(edge_id)
+
     if point_no:
-        raise ValueError(f"Missing final trip delimiter in {path}")
+        raise ValueError(f"Missing end of {split} trip {trip_id}")
 
 
-def load_porto(cursor):
-    with TemporaryDirectory(prefix="diffmm-porto-") as directory:
-        root = Path(directory)
-        for name in ("roadnetwork/nodeOSM.txt", "roadnetwork/edgeOSM.txt", *(f"traj_{s}.txt" for s in SPLITS)):
-            print(f"Downloading {name}", flush=True)
-            with urlopen(f"{SOURCE}/{name}", timeout=60) as response, (root / Path(name).name).open("wb") as file:
-                copyfileobj(response, file)
-
-        cursor.execute(SCHEMA)
-        copy_rows(cursor, "nodes", "node_id, geometry", nodes(root / "nodeOSM.txt"))
-        copy_rows(cursor, "edges", "edge_id, from_node_id, to_node_id, geometry", edges(root / "edgeOSM.txt"))
-        for split in SPLITS:
-            copy_rows(
-                cursor, "gps_points", "split, trip_id, point_no, recorded_at, latitude, longitude, matched_edge_id",
-                points(root / f"traj_{split}.txt", split),
-            )
+def insert_trajectories(db, archive):
+    print("Inserting trajectories...")
+    query = """
+        COPY diffmm_porto.gps_points
+            (split, trip_id, point_no, recorded_at, latitude, longitude, matched_edge_id)
+        FROM STDIN WITH CSV
+    """
+    with db.connection.cursor() as cursor:
+        for split in TRAJECTORIES:
+            print(f"  traj_{split}.txt")
+            for batch in batched(read_points(archive, split), 5000):
+                insert_rows(cursor, query, batch)
 
 
-def import_porto(connection):
-    # Hold the lock through commit so concurrent jobs can't both create the schema.
-    with connection, connection.cursor() as cursor:
-        cursor.execute("SELECT pg_advisory_xact_lock(hashtext('diffmm_porto'))")
-        cursor.execute("SELECT to_regnamespace('diffmm_porto') IS NOT NULL")
-        already_exists = cursor.fetchone()[0]
-        if not already_exists:
-            load_porto(cursor)
+def main(path=None):
+    engine = get_engine()
+    with engine.begin() as db:
+        db.exec_driver_sql("SELECT pg_advisory_xact_lock(hashtext('diffmm_porto'))")
+        if is_complete(db):
+            print("Porto already imported.")
+            return
 
-        # Accept a complete schema from the earlier manual importer, but do not
-        # silently accept partial data or overwrite it on retries.
-        cursor.execute("SELECT (SELECT count(*) FROM diffmm_porto.nodes), (SELECT count(*) FROM diffmm_porto.edges)")
-        if cursor.fetchone() != NETWORK_COUNTS:
-            raise ValueError("Unexpected Porto road network counts in diffmm_porto; no changes committed")
-        cursor.execute("SELECT split, count(DISTINCT trip_id), count(*) FROM diffmm_porto.gps_points GROUP BY split")
-        if {split: (trips, rows) for split, trips, rows in cursor} != SPLITS:
-            raise ValueError("Unexpected Porto counts in diffmm_porto; no changes committed")
-        cursor.execute(Path(__file__).with_name("porto_trip_points.sql").read_text())
-    print("Porto already imported; trip_map is up to date." if already_exists else "Porto import complete.", flush=True)
+        if path is None:
+            path = download_porto()
 
+        with zipfile.ZipFile(path) as archive:
+            db.exec_driver_sql("TRUNCATE diffmm_porto.gps_points, diffmm_porto.edges, diffmm_porto.nodes")
+            insert_nodes(db, archive)
+            insert_edges(db, archive)
+            insert_trajectories(db, archive)
 
-def main():
-    connection = psycopg2.connect(
-        host=os.environ["POSTGRES_HOST"],
-        dbname=os.environ["POSTGRES_DB"],
-        user=os.environ["POSTGRES_USER"],
-        password=os.environ["POSTGRES_PASSWORD"],
-        connect_timeout=10,
-    )
-    try:
-        import_porto(connection)
-    finally:
-        connection.close()
+        if not is_complete(db):
+            raise ValueError("Porto counts do not match the release")
+
+    print("Done")
 
 
 if __name__ == "__main__":
-    main()
+    main(*sys.argv[1:])

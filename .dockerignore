@@ -1,6 +1,9 @@
 .git
+.idea
 .venv
 __pycache__
 *.py[cod]
-.bj_data
+bj_data
+porto_data
+.DS_Store
 .env

@@ -83,15 +83,18 @@ docker compose up -d --build db
 ### Run migrations
 
 ```bash
-docker compose run --rm migrate
+docker compose run --rm --build migrate
 ```
 
 Migrations are tracked in `schema_migrations` by their path relative to `migrations/files/`, so each file runs once.
+Fresh databases start at `0002_dataset_tables.sql`. Existing databases keep their earlier migration records and any tables created by the retired examples.
 
 - **Shared migrations** go directly in `migrations/files/` (e.g. `0002_dataset_tables.sql`). They run first, in filename order.
 - **Task-specific migrations** go in `migrations/files/<task>/`, a folder named after the subject or task (e.g. `attribute_prediction`), numbered from `0001` within the folder. They create their objects in a schema with the same name as the folder. Task folders run after the shared files, alphabetically.
 
 `0002_dataset_tables.sql` creates the dataset tables (`osm_nodes`, `osm_edges`, `trajectories`) and the `trajectory_lines` view. The importer only loads rows into them, so task-specific migrations can safely build views and foreign keys on them (`osm_nodes.osmid` and `osm_edges.fid` are primary keys). Migrations always run before the import.
+
+`0003_porto_tables.sql` creates the `diffmm_porto` tables and `trip_map` view. It keeps existing Porto rows. Running migrations alone does not download the dataset.
 
 ### Just get data?
 
@@ -99,7 +102,9 @@ Migrations are tracked in `schema_migrations` by their path relative to `migrati
 docker compose up -d --build get-data
 ```
 
-The importer fills `osm_nodes`, `osm_edges`, and `trajectories` (created by the migrations, together with the `trajectory_lines` view). The trajectory table stores `taxi_id` from CSV column 1 and `trajectory_id` from CSV column 2. `trajectory_lines` creates one road-following PostGIS line per trip when queried. Use `dataset = 'traj_train_100'` when viewing the complete training data because the smaller training files overlap. Release files are checksum-verified and cached in the `dataset` Docker volume. The map is extracted into `bj_data/map/`. On re-import, nodes and edges are upserted on their primary key and trajectories are reloaded; the tables themselves are never dropped.
+The importer fills `osm_nodes`, `osm_edges`, and `trajectories` (created by the migrations, together with the `trajectory_lines` view). The trajectory table stores `taxi_id` from CSV column 1 and `trajectory_id` from CSV column 2. `trajectory_lines` creates one road-following PostGIS line per trip when queried. Use `dataset = 'traj_train_100'` when viewing the complete training data because the smaller training files overlap.
+
+The importer first checks the road network and trip counts for each file against the known Beijing release counts. If they match, it skips the import without reading or downloading any files. Otherwise it verifies the cached files in the `dataset` Docker volume, downloads missing or invalid files, and extracts the map into `bj_data/map/`. It updates nodes and edges in place and reloads trajectories in one transaction. If the import fails or the final counts do not match, the previous data is restored.
 
 ### Import DiffMM Porto locally
 
@@ -107,7 +112,11 @@ The importer fills `osm_nodes`, `osm_edges`, and `trajectories` (created by the 
 docker compose run --rm --build get-porto
 ```
 
-Compose starts the database if needed. The importer downloads the published train, validation, and test subsets and their matching road network, then loads them in one transaction. It creates a separate `diffmm_porto` schema without changing the existing Beijing tables. A rerun verifies the road network and split totals and refreshes the map view without downloading or overwriting data. If a pre-existing Porto schema is incomplete, the job fails without replacing it.
+Compose starts the database and runs migrations before importing. If the road network, trip and GPS point counts match the full release, the importer skips the download. Otherwise it checks the SHA-256 checksum of `porto_data/porto.zip` and downloads [porto.zip](https://github.com/astep-aau/Database/releases/tag/porto-v1.0.0) only if the file is missing or invalid. Compose keeps the verified ZIP in the `porto_data` volume for offline reimports.
+
+The importer replaces the Porto road network and all 1,013,437 trips in one transaction. If the import fails or the final counts do not match, the previous data is restored.
+
+To use a local ZIP without downloading anything, [run migrations](#run-migrations) first, then run `python import_porto.py ~/Downloads/porto.zip` with Python 3.12+ and the project dependencies. The importer reads the `porto/` folder directly inside the ZIP.
 
 - `diffmm_porto.nodes` and `diffmm_porto.edges` contain the Porto road network and geometries.
 - `diffmm_porto.gps_points` contains the recorded GPS coordinates and the published `matched_edge_id` for each point. Trip IDs are local to each split. Use `(split, trip_id)` and sort by `point_no` to retrieve one trip.

@@ -21,7 +21,7 @@ jobs:
         uses: actions/checkout@v6
 
       - name: check python
-        run: python -m py_compile import_data.py download_data.py import_porto.py migrations/apply_migrations.py
+        run: python -m py_compile database.py download_data.py import_beijing.py import_porto.py migrations/apply_migrations.py
 
   build-and-push:
     needs: check
@@ -60,7 +60,7 @@ jobs:
   deploy:
     needs: build-and-push
     runs-on: self-hosted
-    timeout-minutes: 360
+    timeout-minutes: 480
     env:
       KUBECONFIG: /etc/k3s-kubeconfig
     steps:
@@ -102,7 +102,7 @@ jobs:
         run: |
           job="dataset-porto-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           sed -e "s|PORTO_JOB|$job|" -e "s|DATASET_IMAGE|ghcr.io/${{ github.repository_owner }}/data:${{ github.sha }}|" k8s/import-porto.yaml | kubectl create -f -
-          if ! kubectl wait --for=condition=complete "job/$job" -n main --timeout=16m; then
+          if ! kubectl wait --for=condition=complete "job/$job" -n main --timeout=121m; then
             kubectl logs "job/$job" -n main || true
             exit 1
           fi

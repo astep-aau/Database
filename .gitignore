@@ -2,4 +2,7 @@
 __pycache__/
 *.py[cod]
 .venv/
+.idea/
 bj_data/
+porto_data/
+.DS_Store

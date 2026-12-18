@@ -6,6 +6,6 @@ ENV PYTHONUNBUFFERED=1
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY import_data.py download_data.py import_porto.py porto_trip_points.sql .
+COPY database.py download_data.py import_beijing.py import_porto.py .
 
-CMD ["python", "import_data.py"]
+CMD ["python", "import_beijing.py"]
